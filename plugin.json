@@ -1,0 +1,46 @@
+{
+  "id": "bridge-starlink",
+  "name": "Starlink Bridge",
+  "description": "Official Starlink 3-endpoint pull/report bridge plugin connecting Bazaar Compute Node to Bazaar Server",
+  "kind": "bridge",
+  "version": "0.4.0-rc.1",
+  "apiVersion": 1,
+  "minHostVersion": "0.4.0-rc.1",
+  "license": "Apache-2.0",
+  "main": "index.lua",
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": ["serverUrl", "token"],
+    "properties": {
+      "serverUrl": {
+        "type": "string",
+        "title": "Starlink Base URL",
+        "description": "Base Starlink URL (e.g. https://bazaar.example.com/starlink/v1)"
+      },
+      "token": {
+        "type": "string",
+        "title": "Computer Token",
+        "description": "Bearer authentication token issued by Bazaar Server",
+        "writeOnly": true
+      },
+      "reportIntervalMs": {
+        "type": "integer",
+        "title": "Event Flush Interval (ms)",
+        "default": 1500
+      }
+    }
+  },
+  "capabilities": [],
+  "permissions": {
+    "network": ["*"],
+    "hostApi": [
+      "node.*",
+      "agents.*",
+      "plugins.*",
+      "reviews.*",
+      "events.*",
+      "config.*"
+    ]
+  }
+}
