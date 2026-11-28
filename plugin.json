@@ -11,18 +11,27 @@
   "configSchema": {
     "type": "object",
     "additionalProperties": false,
-    "required": ["serverUrl", "token"],
     "properties": {
+      "server": {
+        "type": "string",
+        "title": "Server URL",
+        "description": "Bazaar Server base URL (e.g. https://bazaar.example.com; /starlink/v1 appended automatically)"
+      },
       "serverUrl": {
         "type": "string",
         "title": "Starlink Base URL",
-        "description": "Base Starlink URL (e.g. https://bazaar.example.com/starlink/v1)"
+        "description": "Explicit Starlink API URL (e.g. https://bazaar.example.com/starlink/v1)"
       },
       "token": {
         "type": "string",
         "title": "Computer Token",
         "description": "Bearer authentication token issued by Bazaar Server",
         "writeOnly": true
+      },
+      "tokenEnv": {
+        "type": "string",
+        "title": "Computer Token Env Var",
+        "description": "Optional environment variable name containing the Computer Token"
       },
       "reportIntervalMs": {
         "type": "integer",
@@ -41,6 +50,7 @@
       "reviews.*",
       "events.*",
       "config.*"
-    ]
+    ],
+    "env": true
   }
 }
