@@ -1,0 +1,52 @@
+id = "bridge-starlink"
+name = "Starlink Bridge"
+description = "Official Starlink 3-endpoint pull/report bridge plugin connecting Bazaar Compute Node to Bazaar Server"
+kind = "bridge"
+version = "0.4.0-rc.1"
+api_version = 1
+min_host_version = "0.4.0-rc.1"
+license = "Apache-2.0"
+main = "index.lua"
+capabilities = []
+
+[permissions]
+network = ["*"]
+host_api = [
+  "node.*",
+  "agents.*",
+  "plugins.*",
+  "reviews.*",
+  "events.*",
+  "config.*",
+]
+env = true
+
+[config_schema]
+type = "object"
+additional_properties = false
+
+[config_schema.properties.server]
+type = "string"
+title = "Server URL"
+description = "Bazaar Server base URL (e.g. https://bazaar.example.com; /starlink/v1 appended automatically)"
+
+[config_schema.properties.serverUrl]
+type = "string"
+title = "Starlink Base URL"
+description = "Explicit Starlink API URL (e.g. https://bazaar.example.com/starlink/v1)"
+
+[config_schema.properties.token]
+type = "string"
+title = "Computer Token"
+description = "Bearer authentication token issued by Bazaar Server"
+write_only = true
+
+[config_schema.properties.tokenEnv]
+type = "string"
+title = "Computer Token Env Var"
+description = "Optional environment variable name containing the Computer Token"
+
+[config_schema.properties.reportIntervalMs]
+type = "integer"
+title = "Event Flush Interval (ms)"
+default = 1500
