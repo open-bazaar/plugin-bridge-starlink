@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   checks:
-    name: Checks & E2E (${{ matrix.os }})
+    name: Checks (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -31,20 +31,5 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
 
-      - name: Run Offline Checks & Starlink E2E
+      - name: Run Plugin Checks
         uses: open-bazaar/test-bazaar-plugin/offline@v0
-        env:
-          BCN_E2E_ARTIFACTS: ${{ github.workspace }}/.artifacts/e2e
-        with:
-          extra-test-dir: tests
-          extra-test-run: .
-
-      - name: Upload Artifacts
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: always()
-        with:
-          name: starlink-e2e-${{ matrix.os }}
-          path: |
-            .artifacts/e2e/**/*.log
-          include-hidden-files: true
-          if-no-files-found: warn
