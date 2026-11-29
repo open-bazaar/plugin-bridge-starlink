@@ -32,4 +32,6 @@ jobs:
           ref: ${{ inputs.ref || github.sha }}
 
       - name: Run Plugin Checks
-        uses: open-bazaar/test-bazaar-plugin/offline@v0
+        uses: open-bazaar/test-bazaar-plugin/offline@fix/0.4-parity
+        with:
+          bcn-ref: fix/harness-bcc-exec-override
