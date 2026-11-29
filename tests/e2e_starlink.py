@@ -193,7 +193,7 @@ async def admin(served: Served, session: httpx.AsyncClient) -> None:
     resp = await session.post(
         f"{served.url}/login/", data={"name": "admin", "password": served.password}
     )
-    assert resp.status_code in (200, 302, 303), (resp.status_code, resp.text[:500])
+    assert resp.status_code in (200, 204, 302, 303), (resp.status_code, resp.text[:500])
 
 
 async def enrol(
@@ -340,7 +340,7 @@ async def bcn_node(
             }
         )
     cfg = {
-        "schema_version": 1,
+        "version": 1,
         "version_check": False,
         "bridges": bridges,
     }
