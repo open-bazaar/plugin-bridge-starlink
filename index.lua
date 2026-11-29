@@ -138,13 +138,11 @@ local function observeLinkFailure(kind, errKind, detail)
     local msg = tostring(detail or "")
     -- 0.3 parity (contrib-starlink/link.py:84-99, F110): emit structured starlink.failed audit event
     -- so Bazaar Server receives failure history once connectivity recovers.
-    pcall(audit.emit, {
-      type = "starlink.failed",
-      agentId = "",
-      payload = {
-        request = kind,
-        server = baseUrl,
-      },
+    pcall(audit.emit, "starlink.failed", {
+      request = kind,
+      server = baseUrl,
+    }, {
+      level = "warn",
       error = {
         kind = nonEmptyString(errKind) or "error",
         message = msg,
@@ -166,12 +164,10 @@ local function observeLinkRecovered(kind)
   wakeBackoffWaiters()
   if linkFailed[kind] then
     linkFailed[kind] = nil
-    pcall(audit.emit, {
-      type = "starlink.recovered",
-      agentId = "",
-      payload = {
-        request = kind,
-      },
+    pcall(audit.emit, "starlink.recovered", {
+      request = kind,
+    }, {
+      level = "info",
     })
     log.info("starlink.recovered", {
       request = kind,
