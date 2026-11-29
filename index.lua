@@ -142,7 +142,7 @@ local function observeLinkFailure(kind, errKind, detail)
       request = kind,
       server = baseUrl,
     }, {
-      level = "warn",
+      level = "error",
       error = {
         kind = nonEmptyString(errKind) or "error",
         message = msg,
@@ -367,15 +367,29 @@ local function validateRemoteCall(call)
   if type(call.request) ~= "table" then
     return nil, nil, nil, "call.request must be an object"
   end
-  local method = nonEmptyString(call.request.method)
-  if not method then
+  local rawMethod = nonEmptyString(call.request.method)
+  if not rawMethod then
     return nil, nil, nil, "call.request.method must be a non-empty string"
   end
-  local params = call.request.params
-  if isNull(params) then
-    params = {}
-  elseif type(params) ~= "table" then
-    return nil, nil, nil, "call.request.params must be an object"
+  local rawService = nonEmptyString(call.request.service)
+  local method = rawService and (rawService .. "." .. rawMethod) or rawMethod
+  local params = {}
+  if not isNull(call.request.params) then
+    if type(call.request.params) ~= "table" then
+      return nil, nil, nil, "call.request.params must be an object"
+    end
+    params = call.request.params
+  else
+    if type(call.request.args) == "table" and type(call.request.args[1]) == "table" then
+      for k, v in pairs(call.request.args[1]) do
+        params[k] = v
+      end
+    end
+    if type(call.request.kwargs) == "table" then
+      for k, v in pairs(call.request.kwargs) do
+        params[k] = v
+      end
+    end
   end
   return rawNum, method, params, nil
 end
@@ -401,26 +415,25 @@ local function handleServerCall(call)
     return
   end
   if ok then
-    payloadObj = { ok = true, result = result }
+    payloadObj = { kind = "result", value = (result ~= nil) and result or json.null }
   else
     local errType, errMsg = classifyRemoteCallError(result)
     if errType == "TimeoutError" then
       errMsg = "the node did not answer within " .. tostring(math.floor(ANSWER_DEADLINE_MS / 1000)) .. " seconds"
     end
     payloadObj = {
-      ok = false,
-      error = { type = errType, message = errMsg },
+      kind = "error",
+      type = errType,
+      message = errMsg,
     }
   end
 
   local body = json.encode(payloadObj)
   if #body > MAX_BODY_BYTES then
     body = json.encode({
-      ok = false,
-      error = {
-        type = "ResultTooLarge",
-        message = "the answer is " .. tostring(#body) .. " bytes, more than the server takes",
-      },
+      kind = "error",
+      type = "ResultTooLarge",
+      message = "the answer is " .. tostring(#body) .. " bytes, more than the server takes",
     })
   end
 
@@ -543,51 +556,95 @@ local function envelopeSize(runId)
   return #('{"run_id":' .. json.encode(runId) .. ',"events":[]}')
 end
 
-local function encodeEvent(ev)
+local function buildAuditContext(ev)
+  local src = type(ev.context) == "table" and ev.context or {}
+  local agentId = nonEmptyString(src.agent_id)
+    or nonEmptyString(src.agentId)
+    or nonEmptyString(ev.agentId)
+    or "node"
+  local ctx = {
+    agent_id = agentId,
+  }
+  local fields = {
+    { "channel", "channel" },
+    { "connection", "connection" },
+    { "harness", "harness" },
+    { "target_kind", "targetKind" },
+    { "thread_id", "threadId" },
+    { "message_id", "messageId" },
+    { "sender_id", "senderId" },
+    { "session_id", "sessionId" },
+    { "turn_id", "turnId" },
+    { "call_id", "callId" },
+    { "provider_session_id", "providerSessionId" },
+    { "provider_turn_id", "providerTurnId" },
+  }
+  for _, pair in ipairs(fields) do
+    local snake, camel = pair[1], pair[2]
+    local val = nonEmptyString(src[snake]) or nonEmptyString(src[camel])
+    if val ~= nil then
+      ctx[snake] = val
+    end
+  end
+  return ctx
+end
+
+local function encodeAuditEnvelope(ev, payload)
   local runId = stringOrEmpty(ev.runId)
   local rawSeq = finiteNumber(ev.seq)
   local seq = rawSeq and math.floor(rawSeq) or 0
-  local createdAt = time.nowMs()
-  if not isNull(ev.createdAt) then
-    local ct = type(ev.createdAt)
-    if ct == "number" then
-      local n = finiteNumber(ev.createdAt)
-      if n and n ~= 0 then
-        createdAt = math.floor(n)
-      end
-    elseif ct == "string" and ev.createdAt ~= "" then
-      createdAt = ev.createdAt
-    end
+  local now = time.nowMs()
+  local occurredAtMs = finiteNumber(ev.occurredAtMs) or finiteNumber(ev.createdAt) or now
+  occurredAtMs = math.floor(occurredAtMs)
+  local observedAtMs = finiteNumber(ev.observedAtMs) or occurredAtMs
+  observedAtMs = math.floor(observedAtMs)
+  local monotonicNs = finiteNumber(ev.monotonicNs)
+  if monotonicNs == nil then
+    monotonicNs = (type(time.monotonicNs) == "function" and finiteNumber(time.monotonicNs())) or 0
   end
-  local eventType = not isNull(ev.type) and ev.type or nil
-  local agentId = stringOrEmpty(ev.agentId)
-  local actorId = stringOrEmpty(ev.actorId)
-  local pluginId = stringOrEmpty(ev.pluginId)
-  local payload = type(ev.payload) == "table" and ev.payload or {}
+  monotonicNs = math.floor(monotonicNs)
 
-  local encoded = json.encode({
-    sequence = seq,
+  local evId = nonEmptyString(ev.id) or (runId .. ":" .. tostring(seq))
+  local eventName = nonEmptyString(ev.type) or "node.event"
+  local out = {
+    id = evId,
     run_id = runId,
-    event_type = eventType,
-    agent_id = agentId,
-    actor_id = actorId,
-    plugin_id = pluginId,
-    payload = payload,
-    created_at = createdAt,
-  })
+    sequence = seq,
+    event_name = eventName,
+    occurred_at_ms = occurredAtMs,
+    observed_at_ms = observedAtMs,
+    monotonic_ns = monotonicNs,
+    context = buildAuditContext(ev),
+    payload = (payload ~= nil) and payload or {},
+  }
+  local hasErr = type(ev.error) == "table" or stringOrEmpty(ev.level):lower() == "error"
+  if hasErr then
+    out.level = "error"
+    local errTbl = type(ev.error) == "table" and ev.error or {}
+    local errObj = {
+      kind = nonEmptyString(errTbl.kind) or "error",
+    }
+    local errMsg = nonEmptyString(errTbl.message)
+    if errMsg ~= nil then
+      errObj.message = errMsg
+    end
+    out.error = errObj
+  else
+    out.level = "info"
+  end
+  return json.encode(out), runId, seq
+end
+
+local function encodeEvent(ev)
+  local payload = ev.payload
+  if isNull(payload) then
+    payload = {}
+  end
+  local encoded, runId, seq = encodeAuditEnvelope(ev, payload)
   local envLen = envelopeSize(runId)
   if envLen + #encoded > BATCH_BYTES then
     local payloadLen = #json.encode(payload)
-    encoded = json.encode({
-      sequence = seq,
-      run_id = runId,
-      event_type = eventType,
-      agent_id = agentId,
-      actor_id = actorId,
-      plugin_id = pluginId,
-      payload = { omitted = payloadLen },
-      created_at = createdAt,
-    })
+    encoded = encodeAuditEnvelope(ev, { omitted = payloadLen })
   end
   return { runId = runId, seq = seq, encoded = encoded, envLen = envLen }
 end
