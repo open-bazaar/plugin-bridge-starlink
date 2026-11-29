@@ -343,6 +343,7 @@ local function classifyRemoteCallError(errObj)
     or lower:find("unknown control method", 1, true)
     or lower:find("not permitted", 1, true)
     or lower:find("not allowed", 1, true)
+    or lower:find("not approved", 1, true)
     or lower:find("forbidden", 1, true)
   then
     return "LookupError", msg
