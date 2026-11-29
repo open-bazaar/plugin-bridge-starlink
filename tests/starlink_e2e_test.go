@@ -460,14 +460,19 @@ func TestStarlinkCursorBoundToRunIdAcrossRestartAndFinalNodeStoppedFlush(t *test
 	}
 
 	// Trigger graceful shutdown via admin IPC (works cleanly on Unix and Windows) so
-	// host publishes node.stopped before bridge.stop() flushes it.
+	// host publishes node.stopped before bridge.stop() flushes it. Wait for node.stopped
+	// before calling node1.Stop() so Windows does not force-kill during graceful teardown.
 	if err := node1.adminCall("node.shutdown", map[string]any{}, nil); err != nil {
 		_ = node1.Stop()
 		t.Fatalf("node1 admin node.shutdown: %v", err)
 	}
-	_ = node1.Stop()
-
 	stopped1 := srv.waitEventType(t, "node.stopped", 10*time.Second)
+	select {
+	case waitErr := <-node1.done:
+		node1.done <- waitErr
+	case <-time.After(10 * time.Second):
+	}
+	_ = node1.Stop()
 	if stopped1.RunID != started1.RunID {
 		t.Fatalf("expected node.stopped for run1 %q, got %+v", started1.RunID, stopped1)
 	}
@@ -534,11 +539,13 @@ func TestStarlinkErrorClassificationValidationAndLinkTransitions(t *testing.T) {
 		t.Fatalf("expected error.type=LookupError for unexposed method, got %+v", ans1)
 	}
 
-	// 2. Malformed calls (missing number, bad params) are ignored without PUT announce/0.
+	// 2. Malformed calls (missing number, bad params with monotonic number) are ignored without PUT announce/0.
 	srv.mu.Lock()
+	srv.nextCall++
+	badNum := srv.nextCall
 	srv.rawExtraCalls = append(srv.rawExtraCalls,
 		map[string]any{"request": map[string]any{"method": "node.info", "params": map[string]any{}}},
-		map[string]any{"number": 999, "request": map[string]any{"method": "node.info", "params": "not-an-object"}},
+		map[string]any{"number": badNum, "request": map[string]any{"method": "node.info", "params": "not-an-object"}},
 	)
 	srv.mu.Unlock()
 	c2 := srv.enqueueCall("node.info", map[string]any{})

@@ -421,19 +421,42 @@ local function listenLoop()
         backoff = math.min(backoff * 2, LAST_BACKOFF_MS)
       else
         observeLinkRecovered("listen")
-        backoff = FIRST_BACKOFF_MS
-        if type(parsed) == "table" and type(parsed.calls) == "table" then
+        local madeProgress = false
+        local hadCalls = false
+        if type(parsed) == "table" and type(parsed.calls) == "table" and #parsed.calls > 0 then
+          hadCalls = true
           for _, call in ipairs(parsed.calls) do
             local callNum, _, _, valErr = validateRemoteCall(call)
             if valErr ~= nil then
+              -- Advance past validly numbered malformed calls so servers retaining calls > after
+              -- do not replay the same rejected entry in a tight loop.
+              if type(call) == "table" then
+                local rawNum = finiteNumber(call.number)
+                if rawNum ~= nil and rawNum >= 1 and math.floor(rawNum) == rawNum then
+                  local safeNum = math.floor(rawNum)
+                  if safeNum > afterCall then
+                    afterCall = safeNum
+                    madeProgress = true
+                  end
+                end
+              end
               log.warn("starlink skipping malformed call entry", { error = valErr })
             else
               if callNum > afterCall then
                 afterCall = callNum
+                madeProgress = true
               end
               task.fork(handleServerCall, call)
             end
           end
+        end
+        if hadCalls and not madeProgress then
+          if not cancellableSleep(backoff) then
+            break
+          end
+          backoff = math.min(backoff * 2, LAST_BACKOFF_MS)
+        else
+          backoff = FIRST_BACKOFF_MS
         end
       end
     end
