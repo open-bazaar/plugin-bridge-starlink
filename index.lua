@@ -9,6 +9,7 @@ local http = require("bazaar.http")
 local json = require("bazaar.json")
 local time = require("bazaar.time")
 local log = require("bazaar.log")
+local audit = require("bazaar.audit")
 local secrets = require("bazaar.secrets")
 local kv = require("bazaar.kv")
 local api = require("bazaar.api")
@@ -17,27 +18,34 @@ local BATCH_BYTES = 512 * 1024
 local MAX_BODY_BYTES = 1024 * 1024
 local FIRST_BACKOFF_MS = 1000
 local LAST_BACKOFF_MS = 60000
-local REQUEST_TIMEOUT_MS = 30000
+-- 0.3 parity (contrib-starlink/link.py & calls.py, F106/F107):
+-- non-listen requests time out at 10s, listen holds 25s + 5s grace = 30s,
+-- and remote call execution + announce share one 60s deadline from call receipt.
+local REQUEST_TIMEOUT_MS = 10000
 local FINAL_FLUSH_TIMEOUT_MS = 5000
-local LISTEN_TIMEOUT_MS = 90000
-local ANNOUNCE_DEADLINE_MS = 60000
-local DEFAULT_REPORT_INTERVAL_MS = 1500
-local MIN_REPORT_INTERVAL_MS = 250
+local HOLD_MS = 25000
+local GRACE_MS = 5000
+local LISTEN_TIMEOUT_MS = HOLD_MS + GRACE_MS
+local ANSWER_DEADLINE_MS = 60000
+local REPORT_POLL_INTERVAL_MS = 200
 local KV_CURSOR = "starlink:cursor"
 
 local baseUrl = ""
 local authToken = ""
-local reportIntervalMs = DEFAULT_REPORT_INTERVAL_MS
 local stopping = false
 local afterCall = 0
 local currentRunId = ""
 local confirmedSeq = 0
 local fetchedSeq = 0
 local queueBytes = 0
+local droppedEvents = 0
 local eventQueue = {} -- FIFO queue of { runId, seq, encoded }
 local queueHead = 1
 local queueTail = 0
 local activeTimers = {}
+local backoffWaiters = {}
+local sharedBackoffMs = FIRST_BACKOFF_MS
+local linkThrough = false
 local linkFailed = {} -- [kind] = true while in failed state
 local stop
 
@@ -81,6 +89,19 @@ local function finiteNumber(v)
   return n
 end
 
+local function exactInteger(v)
+  if type(v) ~= "number" then
+    return nil
+  end
+  if v ~= v or v == math.huge or v == -math.huge then
+    return nil
+  end
+  if math.floor(v) ~= v then
+    return nil
+  end
+  return v
+end
+
 local function nowMs()
   if timers.nowMs then
     return timers.nowMs()
@@ -100,23 +121,61 @@ local function clampDelayMs(ms)
   return n
 end
 
-local function observeLinkFailure(kind, detail)
+local function wakeBackoffWaiters()
+  local waiters = backoffWaiters
+  backoffWaiters = {}
+  for timer in pairs(waiters) do
+    pcall(function()
+      timer:cancel()
+    end)
+  end
+end
+
+local function observeLinkFailure(kind, errKind, detail)
+  linkThrough = false
   if not linkFailed[kind] then
     linkFailed[kind] = true
+    local msg = tostring(detail or "")
+    -- 0.3 parity (contrib-starlink/link.py:84-99, F110): emit structured starlink.failed audit event
+    -- so Bazaar Server receives failure history once connectivity recovers.
+    pcall(audit.emit, {
+      type = "starlink.failed",
+      agentId = "",
+      payload = {
+        request = kind,
+        server = baseUrl,
+      },
+      error = {
+        kind = nonEmptyString(errKind) or "error",
+        message = msg,
+      },
+    })
     log.warn("starlink.failed", {
-      kind = kind,
-      serverUrl = baseUrl,
-      error = tostring(detail or ""),
+      request = kind,
+      server = baseUrl,
+      error = msg,
     })
   end
 end
 
 local function observeLinkRecovered(kind)
+  -- 0.3 parity (contrib-starlink/link.py:180-187, F107): any request getting through resets shared
+  -- backoff immediately and wakes all tasks waiting on backoff.
+  sharedBackoffMs = FIRST_BACKOFF_MS
+  linkThrough = true
+  wakeBackoffWaiters()
   if linkFailed[kind] then
     linkFailed[kind] = nil
+    pcall(audit.emit, {
+      type = "starlink.recovered",
+      agentId = "",
+      payload = {
+        request = kind,
+      },
+    })
     log.info("starlink.recovered", {
-      kind = kind,
-      serverUrl = baseUrl,
+      request = kind,
+      server = baseUrl,
     })
   end
 end
@@ -146,9 +205,9 @@ local function loadSavedCursor(expectedRunId)
   if nonEmptyString(parsed.run_id) ~= expectedRunId then
     return 0
   end
-  local n = finiteNumber(parsed.seq)
+  local n = exactInteger(parsed.seq)
   if n and n > 0 then
-    return math.floor(n)
+    return n
   end
   return 0
 end
@@ -188,6 +247,7 @@ end
 local function cancelActiveTimers()
   local pendingTimers = activeTimers
   activeTimers = {}
+  backoffWaiters = {}
   for timer in pairs(pendingTimers) do
     pcall(function()
       timer:cancel()
@@ -210,6 +270,35 @@ local function cancellableSleep(ms)
   end)
   activeTimers[timer] = nil
   return ok and not stopping
+end
+
+-- 0.3 parity (contrib-starlink/link.py:200-209, F107): shared backoff across listen/announce/report,
+-- waking immediately whenever any request succeeds.
+local function sharedBackOff(maxMs)
+  if stopping then
+    return false
+  end
+  local delay = sharedBackoffMs
+  sharedBackoffMs = math.min(delay * 2, LAST_BACKOFF_MS)
+  if type(maxMs) == "number" then
+    delay = math.min(delay, maxMs)
+  end
+  if delay <= 0 or linkThrough then
+    return not stopping
+  end
+  local createOk, created = pcall(timers.create, clampDelayMs(delay))
+  if not createOk or created == nil then
+    return false
+  end
+  local timer <close> = created
+  activeTimers[timer] = true
+  backoffWaiters[timer] = true
+  pcall(function()
+    timer:wait()
+  end)
+  backoffWaiters[timer] = nil
+  activeTimers[timer] = nil
+  return not stopping
 end
 
 local function linkFetch(method, relPath, body, opts)
@@ -275,8 +364,8 @@ local function validateRemoteCall(call)
   if type(call) ~= "table" then
     return nil, nil, nil, "call must be an object"
   end
-  local rawNum = finiteNumber(call.number)
-  if rawNum == nil or rawNum < 1 or math.floor(rawNum) ~= rawNum then
+  local rawNum = exactInteger(call.number)
+  if rawNum == nil or rawNum < 1 then
     return nil, nil, nil, "call.number must be a positive integer"
   end
   if type(call.request) ~= "table" then
@@ -292,7 +381,7 @@ local function validateRemoteCall(call)
   elseif type(params) ~= "table" then
     return nil, nil, nil, "call.request.params must be an object"
   end
-  return math.floor(rawNum), method, params, nil
+  return rawNum, method, params, nil
 end
 
 local function handleServerCall(call)
@@ -305,8 +394,13 @@ local function handleServerCall(call)
     return
   end
 
+  -- 0.3 parity (contrib-starlink/calls.py:60-91, F106): record takenMs BEFORE api.call,
+  -- bound api.call itself to ANSWER_DEADLINE_MS (60s), and share that exact deadline for announce retries.
+  local takenMs = nowMs()
+  local deadline = takenMs + ANSWER_DEADLINE_MS
+
   local payloadObj
-  local ok, result = pcall(api.call, method, params)
+  local ok, result = pcall(api.call, method, params, { timeoutMs = ANSWER_DEADLINE_MS })
   if stopping then
     return
   end
@@ -314,6 +408,9 @@ local function handleServerCall(call)
     payloadObj = { ok = true, result = result }
   else
     local errType, errMsg = classifyRemoteCallError(result)
+    if errType == "TimeoutError" then
+      errMsg = "the node did not answer within " .. tostring(math.floor(ANSWER_DEADLINE_MS / 1000)) .. " seconds"
+    end
     payloadObj = {
       ok = false,
       error = { type = errType, message = errMsg },
@@ -326,13 +423,11 @@ local function handleServerCall(call)
       ok = false,
       error = {
         type = "ResultTooLarge",
-        message = "answer exceeds " .. tostring(MAX_BODY_BYTES) .. " byte limit",
+        message = "the answer is " .. tostring(#body) .. " bytes, more than the server takes",
       },
     })
   end
 
-  local deadline = nowMs() + ANNOUNCE_DEADLINE_MS
-  local backoff = FIRST_BACKOFF_MS
   while (not stopping) and nowMs() < deadline do
     local remaining = math.max(1, deadline - nowMs())
     local fetchOk, res = pcall(linkFetch, "PUT", "announce/" .. tostring(num), body, {
@@ -342,14 +437,13 @@ local function handleServerCall(call)
       return
     end
     if not fetchOk then
-      observeLinkFailure("announce", res)
+      observeLinkFailure("announce", "transport", res)
       log.warn("starlink announce transport error, retrying", {
         call = num,
         error = tostring(res),
-        backoff = backoff,
       })
     elseif res.rejected then
-      observeLinkFailure("announce", res.error)
+      observeLinkFailure("announce", "http", res.error)
       log.error("starlink token rejected during announce; stopping bridge", {
         call = num,
         error = res.error,
@@ -361,23 +455,20 @@ local function handleServerCall(call)
       observeLinkRecovered("announce")
       return
     else
-      observeLinkFailure("announce", "HTTP " .. tostring(res.status))
+      observeLinkFailure("announce", "http", tostring(res.status))
       log.warn("starlink announce non-2xx, retrying", {
         call = num,
         status = res.status,
-        backoff = backoff,
       })
     end
-    local sleepMs = math.min(backoff, math.max(0, deadline - nowMs()))
-    if sleepMs <= 0 or not cancellableSleep(sleepMs) then
+    local remAfter = math.max(0, deadline - nowMs())
+    if remAfter <= 0 or not sharedBackOff(remAfter) then
       return
     end
-    backoff = math.min(backoff * 2, LAST_BACKOFF_MS)
   end
 end
 
 local function listenLoop()
-  local backoff = FIRST_BACKOFF_MS
   while not stopping do
     local ok, res = pcall(linkFetch, "GET", "listen?after=" .. tostring(afterCall), nil, {
       timeoutMs = LISTEN_TIMEOUT_MS,
@@ -386,25 +477,23 @@ local function listenLoop()
       break
     end
     if not ok then
-      observeLinkFailure("listen", res)
-      log.warn("starlink listen error", { error = tostring(res), backoff = backoff })
-      if not cancellableSleep(backoff) then
+      observeLinkFailure("listen", "transport", res)
+      log.warn("starlink listen error", { error = tostring(res) })
+      if not sharedBackOff() then
         break
       end
-      backoff = math.min(backoff * 2, LAST_BACKOFF_MS)
     elseif res.rejected then
-      observeLinkFailure("listen", res.error)
+      observeLinkFailure("listen", "http", res.error)
       log.error("starlink token rejected during listen; stopping bridge", { error = res.error })
       stopping = true
       cancelActiveTimers()
       error(res.error)
     elseif not res.ok then
-      observeLinkFailure("listen", "HTTP " .. tostring(res.status))
+      observeLinkFailure("listen", "http", tostring(res.status))
       log.warn("starlink listen non-2xx", { status = res.status })
-      if not cancellableSleep(backoff) then
+      if not sharedBackOff() then
         break
       end
-      backoff = math.min(backoff * 2, LAST_BACKOFF_MS)
     else
       local decOk, parsed
       if #res.text > 0 then
@@ -413,12 +502,11 @@ local function listenLoop()
         decOk, parsed = true, {}
       end
       if not decOk then
-        observeLinkFailure("listen", "invalid json: " .. tostring(parsed))
-        log.warn("starlink listen invalid json", { error = tostring(parsed), backoff = backoff })
-        if not cancellableSleep(backoff) then
+        observeLinkFailure("listen", "decode", "invalid json: " .. tostring(parsed))
+        log.warn("starlink listen invalid json", { error = tostring(parsed) })
+        if not sharedBackOff() then
           break
         end
-        backoff = math.min(backoff * 2, LAST_BACKOFF_MS)
       else
         observeLinkRecovered("listen")
         local madeProgress = false
@@ -428,16 +516,11 @@ local function listenLoop()
           for _, call in ipairs(parsed.calls) do
             local callNum, _, _, valErr = validateRemoteCall(call)
             if valErr ~= nil then
-              -- Advance past validly numbered malformed calls so servers retaining calls > after
-              -- do not replay the same rejected entry in a tight loop.
               if type(call) == "table" then
-                local rawNum = finiteNumber(call.number)
-                if rawNum ~= nil and rawNum >= 1 and math.floor(rawNum) == rawNum then
-                  local safeNum = math.floor(rawNum)
-                  if safeNum > afterCall then
-                    afterCall = safeNum
-                    madeProgress = true
-                  end
+                local safeNum = exactInteger(call.number)
+                if safeNum ~= nil and safeNum >= 1 and safeNum > afterCall then
+                  afterCall = safeNum
+                  madeProgress = true
                 end
               end
               log.warn("starlink skipping malformed call entry", { error = valErr })
@@ -451,16 +534,17 @@ local function listenLoop()
           end
         end
         if hadCalls and not madeProgress then
-          if not cancellableSleep(backoff) then
+          if not sharedBackOff() then
             break
           end
-          backoff = math.min(backoff * 2, LAST_BACKOFF_MS)
-        else
-          backoff = FIRST_BACKOFF_MS
         end
       end
     end
   end
+end
+
+local function envelopeSize(runId)
+  return #('{"run_id":' .. json.encode(runId) .. ',"events":[]}')
 end
 
 local function encodeEvent(ev)
@@ -495,7 +579,9 @@ local function encodeEvent(ev)
     payload = payload,
     created_at = createdAt,
   })
-  if #encoded + 64 > BATCH_BYTES then
+  local envLen = envelopeSize(runId)
+  if envLen + #encoded > BATCH_BYTES then
+    local payloadLen = #json.encode(payload)
     encoded = json.encode({
       sequence = seq,
       run_id = runId,
@@ -503,49 +589,62 @@ local function encodeEvent(ev)
       agent_id = agentId,
       actor_id = actorId,
       plugin_id = pluginId,
-      payload = { omitted = #encoded },
+      payload = { omitted = payloadLen },
       created_at = createdAt,
     })
   end
-  return { runId = runId, seq = seq, encoded = encoded }
+  return { runId = runId, seq = seq, encoded = encoded, envLen = envLen }
 end
 
 local function pullEventsIntoQueue(allowDuringStop)
-  if (stopping and not allowDuringStop) or queueBytes >= BATCH_BYTES then
+  if stopping and not allowDuringStop then
     return
   end
-  local sinceOk, res = pcall(api.call, "events.since", { afterSeq = fetchedSeq })
-  if not sinceOk then
-    if not stopping then
-      log.warn("starlink events.since failed", { error = tostring(res) })
+  -- 0.3 parity (contrib-starlink/reports.py:43-61, F108): always pull host events to track ring gaps
+  -- and count any events dropped when the 512 KiB outgoing queue is full.
+  while not (stopping and not allowDuringStop) do
+    local sinceOk, res = pcall(api.call, "events.since", { afterSeq = fetchedSeq })
+    if not sinceOk then
+      if not stopping then
+        log.warn("starlink events.since failed", { error = tostring(res) })
+      end
+      return
     end
-    return
-  end
-  local events = (type(res) == "table" and type(res.events) == "table") and res.events or {}
-  for _, ev in ipairs(events) do
-    if type(ev) == "table" then
-      local item = encodeEvent(ev)
-      if item.runId ~= "" and item.runId ~= currentRunId then
-        currentRunId = item.runId
-        confirmedSeq = loadSavedCursor(currentRunId)
-      end
-      if item.seq <= confirmedSeq then
-        if item.seq > fetchedSeq then
-          fetchedSeq = item.seq
-        end
-      else
-        -- Never drop older unconfirmed events: stop pulling once the bounded 512 KiB buffer
-        -- is full so unpulled events remain safely in the host log for the next flush cycle.
-        if (not queueEmpty()) and (queueBytes + #item.encoded > BATCH_BYTES) then
-          break
-        end
-        if #item.encoded <= BATCH_BYTES then
-          queuePush(item)
+    if type(res) ~= "table" then
+      return
+    end
+    if type(res.dropped) == "number" and res.dropped > 0 then
+      droppedEvents = droppedEvents + math.floor(res.dropped)
+    elseif res.gap == true and type(res.oldestSeq) == "number" and res.oldestSeq > fetchedSeq + 1 then
+      droppedEvents = droppedEvents + math.floor(res.oldestSeq - fetchedSeq - 1)
+    end
+    local events = type(res.events) == "table" and res.events or {}
+    if #events == 0 then
+      return
+    end
+    local advanced = false
+    for _, ev in ipairs(events) do
+      if type(ev) == "table" then
+        local item = encodeEvent(ev)
+        if item.runId ~= "" and item.runId ~= currentRunId then
+          currentRunId = item.runId
+          confirmedSeq = loadSavedCursor(currentRunId)
         end
         if item.seq > fetchedSeq then
           fetchedSeq = item.seq
+          advanced = true
+        end
+        if item.seq > confirmedSeq then
+          if item.envLen + #item.encoded > BATCH_BYTES or queueBytes + #item.encoded > BATCH_BYTES then
+            droppedEvents = droppedEvents + 1
+          else
+            queuePush(item)
+          end
         end
       end
+    end
+    if not advanced or #events < 200 then
+      return
     end
   end
 end
@@ -562,8 +661,9 @@ local function flushEventsOnce(opts)
 
   local first = queuePeek()
   local runId = first.runId
+  local envelope = '{"run_id":' .. json.encode(runId) .. ',"events":[]}'
   local batch = {}
-  local size = #runId + 32
+  local size = #envelope
   for i = queueHead, queueTail do
     local item = eventQueue[i]
     local add = #item.encoded + (#batch > 0 and 1 or 0)
@@ -583,48 +683,52 @@ local function flushEventsOnce(opts)
     timeoutMs = reqTimeout,
   })
   if stopping and not finalFlush then
-    return true, false
+    return true, false, false
   end
   if not postOk then
-    observeLinkFailure("report", resp)
+    observeLinkFailure("report", "transport", resp)
     log.warn("starlink report failed", { error = tostring(resp) })
-    return false, false
+    return false, false, false
   end
   if resp.rejected then
-    observeLinkFailure("report", resp.error)
+    observeLinkFailure("report", "http", resp.error)
     log.error("starlink token rejected during report; stopping bridge", { error = resp.error })
     stopping = true
     cancelActiveTimers()
     if not finalFlush then
       error(resp.error)
     end
-    return false, false
+    return false, false, false
   end
   if not resp.ok then
-    observeLinkFailure("report", "HTTP " .. tostring(resp.status))
+    observeLinkFailure("report", "http", tostring(resp.status))
     log.warn("starlink report non-2xx", { status = resp.status })
-    return false, false
+    return false, false, false
   end
 
   if #resp.text == 0 then
-    observeLinkFailure("report", "empty acknowledgement body")
+    observeLinkFailure("report", "protocol", "empty acknowledgement body")
     log.warn("starlink report returned empty acknowledgement body")
-    return false, false
+    return false, false, false
   end
   local decOk, confirmed = pcall(json.decode, resp.text)
   if (not decOk) or type(confirmed) ~= "table" then
-    observeLinkFailure("report", "invalid JSON acknowledgement")
+    observeLinkFailure("report", "protocol", "invalid JSON acknowledgement")
     log.warn("starlink report returned invalid JSON acknowledgement")
-    return false, false
+    return false, false, false
   end
-  local rawConfSeq = finiteNumber(confirmed.sequence)
-  if rawConfSeq == nil then
-    observeLinkFailure("report", "acknowledgement missing numeric sequence")
-    log.warn("starlink report acknowledgement missing numeric sequence")
-    return false, false
+  -- 0.3 parity (contrib-starlink/reports.py:24-26, 87-92, F109): strictly require non-empty
+  -- string run_id AND exact integer sequence before releasing any pending events.
+  local confRun = nonEmptyString(confirmed.run_id)
+  local confSeq = exactInteger(confirmed.sequence)
+  if confRun == nil or confSeq == nil then
+    observeLinkFailure("report", "protocol", "acknowledgement requires string run_id and integer sequence")
+    log.warn("starlink report acknowledgement missing valid run_id or integer sequence", {
+      hasRunId = confRun ~= nil,
+      sequenceType = type(confirmed.sequence),
+    })
+    return false, false, false
   end
-  local confRun = nonEmptyString(confirmed.run_id) or runId
-  local confSeq = math.floor(rawConfSeq)
 
   local popped = 0
   local highestConfirmed = confirmedSeq
@@ -641,32 +745,35 @@ local function flushEventsOnce(opts)
   end
 
   if popped == 0 then
-    observeLinkFailure("report", "acknowledgement did not advance queue")
+    observeLinkFailure("report", "protocol", "acknowledgement did not advance queue")
     log.warn("starlink report acknowledgement did not advance queue", {
       runId = runId,
       confRun = confRun,
       confSeq = confSeq,
     })
-    return false, false
+    return false, false, false
   end
 
   observeLinkRecovered("report")
   if highestConfirmed > confirmedSeq then
     confirmedSeq = highestConfirmed
-    if confRun ~= "" then
-      currentRunId = confRun
-    end
+    currentRunId = confRun
     persistCursor(currentRunId, confirmedSeq)
+  end
+  if droppedEvents > 0 then
+    log.warn(tostring(droppedEvents) .. " audit events were dropped while the server did not take them", {
+      dropped = droppedEvents,
+    })
+    droppedEvents = 0
   end
   return true, not queueEmpty(), true
 end
 
 local function reportLoop()
-  local backoff = FIRST_BACKOFF_MS
   local hasMore = false
   while not stopping do
     if not hasMore then
-      if not cancellableSleep(reportIntervalMs) then
+      if not cancellableSleep(REPORT_POLL_INTERVAL_MS) then
         break
       end
     end
@@ -675,14 +782,12 @@ local function reportLoop()
       break
     end
     if ok then
-      backoff = FIRST_BACKOFF_MS
       hasMore = moreQueued
     else
       hasMore = false
-      if not cancellableSleep(backoff) then
+      if not sharedBackOff() then
         break
       end
-      backoff = math.min(backoff * 2, LAST_BACKOFF_MS)
     end
   end
 end
@@ -709,12 +814,6 @@ local function start(_ctx, config)
   end
   secrets.register(authToken)
 
-  reportIntervalMs = DEFAULT_REPORT_INTERVAL_MS
-  local iv = finiteNumber(cfg.reportIntervalMs)
-  if iv and iv >= MIN_REPORT_INTERVAL_MS then
-    reportIntervalMs = math.floor(iv)
-  end
-
   stopping = false
   afterCall = 0
   currentRunId = ""
@@ -724,7 +823,11 @@ local function start(_ctx, config)
   queueHead = 1
   queueTail = 0
   queueBytes = 0
+  droppedEvents = 0
   activeTimers = {}
+  backoffWaiters = {}
+  sharedBackoffMs = FIRST_BACKOFF_MS
+  linkThrough = false
   linkFailed = {}
 
   -- 0.3 I18 parity: bind persisted event cursor strictly to the active run_id so a

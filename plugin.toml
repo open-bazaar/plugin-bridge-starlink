@@ -45,8 +45,3 @@ write_only = true
 type = "string"
 title = "Computer Token Env Var"
 description = "Optional environment variable name containing the Computer Token"
-
-[config_schema.properties.reportIntervalMs]
-type = "integer"
-title = "Event Flush Interval (ms)"
-default = 1500
