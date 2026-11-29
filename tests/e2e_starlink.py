@@ -250,9 +250,15 @@ class BCNNodeProcess:
     log_path: Path
 
     def log_text(self) -> str:
-        if not self.log_path.is_file():
-            return ""
-        return self.log_path.read_text(encoding="utf-8", errors="replace")
+        parts: list[str] = []
+        if self.log_path.is_file():
+            parts.append(self.log_path.read_text(encoding="utf-8", errors="replace"))
+        logs_dir = self.home / "logs"
+        if logs_dir.is_dir():
+            for p in sorted(logs_dir.glob("*.log*")):
+                if p.is_file():
+                    parts.append(p.read_text(encoding="utf-8", errors="replace"))
+        return "\n".join(parts)
 
     async def stop(self) -> int:
         if self.proc.returncode is None:
@@ -395,7 +401,8 @@ async def test_server_calls_exposed_and_rejects_unexposed(tmp_path: Path):
 
             agents_resp = await ask(served, boss, ref, "agents", "list")
             assert agents_resp.status_code == 200, agents_resp.text
-            assert isinstance(agents_resp.json()["value"], list)
+            agents_val = agents_resp.json()["value"]
+            assert isinstance(agents_val, dict) and isinstance(agents_val.get("agents"), list), agents_val
 
             # Unpermitted / unknown service must be rejected as LookupError.
             kept = await ask(served, boss, ref, "secret", "kept")
