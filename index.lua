@@ -18,17 +18,19 @@ local MAX_BODY_BYTES = 1024 * 1024
 local FIRST_BACKOFF_MS = 1000
 local LAST_BACKOFF_MS = 60000
 local REQUEST_TIMEOUT_MS = 30000
+local FINAL_FLUSH_TIMEOUT_MS = 5000
 local LISTEN_TIMEOUT_MS = 90000
 local ANNOUNCE_DEADLINE_MS = 60000
 local DEFAULT_REPORT_INTERVAL_MS = 1500
 local MIN_REPORT_INTERVAL_MS = 250
-local KV_AFTER_SEQ = "starlink:after_seq"
+local KV_CURSOR = "starlink:cursor"
 
 local baseUrl = ""
 local authToken = ""
 local reportIntervalMs = DEFAULT_REPORT_INTERVAL_MS
 local stopping = false
 local afterCall = 0
+local currentRunId = ""
 local confirmedSeq = 0
 local fetchedSeq = 0
 local queueBytes = 0
@@ -36,6 +38,7 @@ local eventQueue = {} -- FIFO queue of { runId, seq, encoded }
 local queueHead = 1
 local queueTail = 0
 local activeTimers = {}
+local linkFailed = {} -- [kind] = true while in failed state
 local stop
 
 local function isNull(v)
@@ -97,6 +100,59 @@ local function clampDelayMs(ms)
   return n
 end
 
+local function observeLinkFailure(kind, detail)
+  if not linkFailed[kind] then
+    linkFailed[kind] = true
+    log.warn("starlink.failed", {
+      kind = kind,
+      serverUrl = baseUrl,
+      error = tostring(detail or ""),
+    })
+  end
+end
+
+local function observeLinkRecovered(kind)
+  if linkFailed[kind] then
+    linkFailed[kind] = nil
+    log.info("starlink.recovered", {
+      kind = kind,
+      serverUrl = baseUrl,
+    })
+  end
+end
+
+local function persistCursor(runId, seq)
+  if runId == "" or seq <= 0 then
+    return
+  end
+  pcall(kv.set, KV_CURSOR, json.encode({
+    run_id = runId,
+    seq = seq,
+  }))
+end
+
+local function loadSavedCursor(expectedRunId)
+  if expectedRunId == "" then
+    return 0
+  end
+  local kvOk, raw = pcall(kv.get, KV_CURSOR)
+  if (not kvOk) or type(raw) ~= "string" or raw == "" then
+    return 0
+  end
+  local decOk, parsed = pcall(json.decode, raw)
+  if (not decOk) or type(parsed) ~= "table" then
+    return 0
+  end
+  if nonEmptyString(parsed.run_id) ~= expectedRunId then
+    return 0
+  end
+  local n = finiteNumber(parsed.seq)
+  if n and n > 0 then
+    return math.floor(n)
+  end
+  return 0
+end
+
 local function queueEmpty()
   return queueHead > queueTail
 end
@@ -127,6 +183,16 @@ local function queuePop()
   end
   queueBytes = queueBytes - #item.encoded
   return item
+end
+
+local function cancelActiveTimers()
+  local pendingTimers = activeTimers
+  activeTimers = {}
+  for timer in pairs(pendingTimers) do
+    pcall(function()
+      timer:cancel()
+    end)
+  end
 end
 
 local function cancellableSleep(ms)
@@ -185,24 +251,72 @@ local function linkFetch(method, relPath, body, opts)
   return { ok = true, rejected = false, status = res.status, text = text }
 end
 
-local function handleServerCall(call)
+local function classifyRemoteCallError(errObj)
+  local msg = tostring(errObj or "")
+  local lower = msg:lower()
+  if lower:find("method_not_found", 1, true)
+    or lower:find("unknown control method", 1, true)
+    or lower:find("not permitted", 1, true)
+    or lower:find("not allowed", 1, true)
+    or lower:find("forbidden", 1, true)
+  then
+    return "LookupError", msg
+  end
+  if lower:find("deadline exceeded", 1, true) or lower:find("timeout", 1, true) or lower:find("timed out", 1, true) then
+    return "TimeoutError", msg
+  end
+  if lower:find("invalid_", 1, true) or lower:find("requires ", 1, true) then
+    return "ValueError", msg
+  end
+  return "Error", msg
+end
+
+local function validateRemoteCall(call)
   if type(call) ~= "table" then
-    return
+    return nil, nil, nil, "call must be an object"
   end
   local rawNum = finiteNumber(call.number)
-  local num = rawNum and math.floor(rawNum) or 0
-  local req = type(call.request) == "table" and call.request or {}
-  local method = type(req.method) == "string" and req.method or ""
-  local params = type(req.params) == "table" and req.params or {}
+  if rawNum == nil or rawNum < 1 or math.floor(rawNum) ~= rawNum then
+    return nil, nil, nil, "call.number must be a positive integer"
+  end
+  if type(call.request) ~= "table" then
+    return nil, nil, nil, "call.request must be an object"
+  end
+  local method = nonEmptyString(call.request.method)
+  if not method then
+    return nil, nil, nil, "call.request.method must be a non-empty string"
+  end
+  local params = call.request.params
+  if isNull(params) then
+    params = {}
+  elseif type(params) ~= "table" then
+    return nil, nil, nil, "call.request.params must be an object"
+  end
+  return math.floor(rawNum), method, params, nil
+end
+
+local function handleServerCall(call)
+  if stopping then
+    return
+  end
+  local num, method, params, valErr = validateRemoteCall(call)
+  if valErr ~= nil then
+    log.warn("starlink ignoring malformed remote call", { error = valErr })
+    return
+  end
 
   local payloadObj
   local ok, result = pcall(api.call, method, params)
+  if stopping then
+    return
+  end
   if ok then
     payloadObj = { ok = true, result = result }
   else
+    local errType, errMsg = classifyRemoteCallError(result)
     payloadObj = {
       ok = false,
-      error = { type = "Error", message = tostring(result) },
+      error = { type = errType, message = errMsg },
     }
   end
 
@@ -228,21 +342,26 @@ local function handleServerCall(call)
       return
     end
     if not fetchOk then
+      observeLinkFailure("announce", res)
       log.warn("starlink announce transport error, retrying", {
         call = num,
         error = tostring(res),
         backoff = backoff,
       })
     elseif res.rejected then
+      observeLinkFailure("announce", res.error)
       log.error("starlink token rejected during announce; stopping bridge", {
         call = num,
         error = res.error,
       })
-      stop()
-      return
+      stopping = true
+      cancelActiveTimers()
+      error(res.error)
     elseif res.ok then
+      observeLinkRecovered("announce")
       return
     else
+      observeLinkFailure("announce", "HTTP " .. tostring(res.status))
       log.warn("starlink announce non-2xx, retrying", {
         call = num,
         status = res.status,
@@ -267,23 +386,26 @@ local function listenLoop()
       break
     end
     if not ok then
+      observeLinkFailure("listen", res)
       log.warn("starlink listen error", { error = tostring(res), backoff = backoff })
       if not cancellableSleep(backoff) then
         break
       end
       backoff = math.min(backoff * 2, LAST_BACKOFF_MS)
     elseif res.rejected then
+      observeLinkFailure("listen", res.error)
       log.error("starlink token rejected during listen; stopping bridge", { error = res.error })
-      stop()
-      break
+      stopping = true
+      cancelActiveTimers()
+      error(res.error)
     elseif not res.ok then
+      observeLinkFailure("listen", "HTTP " .. tostring(res.status))
       log.warn("starlink listen non-2xx", { status = res.status })
       if not cancellableSleep(backoff) then
         break
       end
       backoff = math.min(backoff * 2, LAST_BACKOFF_MS)
     else
-      backoff = FIRST_BACKOFF_MS
       local decOk, parsed
       if #res.text > 0 then
         decOk, parsed = pcall(json.decode, res.text)
@@ -291,18 +413,26 @@ local function listenLoop()
         decOk, parsed = true, {}
       end
       if not decOk then
-        log.warn("starlink listen invalid json", { error = tostring(parsed) })
-      elseif type(parsed) == "table" and type(parsed.calls) == "table" then
-        for _, call in ipairs(parsed.calls) do
-          if type(call) == "table" then
-            local callNum = finiteNumber(call.number)
-            if callNum then
-              callNum = math.floor(callNum)
+        observeLinkFailure("listen", "invalid json: " .. tostring(parsed))
+        log.warn("starlink listen invalid json", { error = tostring(parsed), backoff = backoff })
+        if not cancellableSleep(backoff) then
+          break
+        end
+        backoff = math.min(backoff * 2, LAST_BACKOFF_MS)
+      else
+        observeLinkRecovered("listen")
+        backoff = FIRST_BACKOFF_MS
+        if type(parsed) == "table" and type(parsed.calls) == "table" then
+          for _, call in ipairs(parsed.calls) do
+            local callNum, _, _, valErr = validateRemoteCall(call)
+            if valErr ~= nil then
+              log.warn("starlink skipping malformed call entry", { error = valErr })
+            else
               if callNum > afterCall then
                 afterCall = callNum
               end
+              task.fork(handleServerCall, call)
             end
-            task.fork(handleServerCall, call)
           end
         end
       end
@@ -357,8 +487,8 @@ local function encodeEvent(ev)
   return { runId = runId, seq = seq, encoded = encoded }
 end
 
-local function pullEventsIntoQueue()
-  if stopping or queueBytes >= BATCH_BYTES then
+local function pullEventsIntoQueue(allowDuringStop)
+  if (stopping and not allowDuringStop) or queueBytes >= BATCH_BYTES then
     return
   end
   local sinceOk, res = pcall(api.call, "events.since", { afterSeq = fetchedSeq })
@@ -372,28 +502,39 @@ local function pullEventsIntoQueue()
   for _, ev in ipairs(events) do
     if type(ev) == "table" then
       local item = encodeEvent(ev)
-      -- Never drop older unconfirmed events: stop pulling once the bounded 512 KiB buffer
-      -- is full so unpulled events remain safely in the host log for the next flush cycle.
-      if (not queueEmpty()) and (queueBytes + #item.encoded > BATCH_BYTES) then
-        break
+      if item.runId ~= "" and item.runId ~= currentRunId then
+        currentRunId = item.runId
+        confirmedSeq = loadSavedCursor(currentRunId)
       end
-      if #item.encoded <= BATCH_BYTES then
-        queuePush(item)
-      end
-      if item.seq > fetchedSeq then
-        fetchedSeq = item.seq
+      if item.seq <= confirmedSeq then
+        if item.seq > fetchedSeq then
+          fetchedSeq = item.seq
+        end
+      else
+        -- Never drop older unconfirmed events: stop pulling once the bounded 512 KiB buffer
+        -- is full so unpulled events remain safely in the host log for the next flush cycle.
+        if (not queueEmpty()) and (queueBytes + #item.encoded > BATCH_BYTES) then
+          break
+        end
+        if #item.encoded <= BATCH_BYTES then
+          queuePush(item)
+        end
+        if item.seq > fetchedSeq then
+          fetchedSeq = item.seq
+        end
       end
     end
   end
 end
 
-local function flushEventsOnce()
-  if stopping then
-    return true, false
+local function flushEventsOnce(opts)
+  local finalFlush = type(opts) == "table" and opts.finalFlush == true
+  if stopping and not finalFlush then
+    return true, false, false
   end
-  pullEventsIntoQueue()
-  if stopping or queueEmpty() then
-    return true, false
+  pullEventsIntoQueue(finalFlush)
+  if (stopping and not finalFlush) or queueEmpty() then
+    return true, false, false
   end
 
   local first = queuePeek()
@@ -411,37 +552,51 @@ local function flushEventsOnce()
   end
   local body = '{"run_id":' .. json.encode(runId) .. ',"events":[' .. table.concat(batch, ",") .. "]}"
 
+  local reqTimeout = REQUEST_TIMEOUT_MS
+  if type(opts) == "table" and type(opts.timeoutMs) == "number" and opts.timeoutMs > 0 then
+    reqTimeout = opts.timeoutMs
+  end
   local postOk, resp = pcall(linkFetch, "POST", "report", body, {
-    timeoutMs = REQUEST_TIMEOUT_MS,
+    timeoutMs = reqTimeout,
   })
-  if stopping then
+  if stopping and not finalFlush then
     return true, false
   end
   if not postOk then
+    observeLinkFailure("report", resp)
     log.warn("starlink report failed", { error = tostring(resp) })
     return false, false
   end
   if resp.rejected then
+    observeLinkFailure("report", resp.error)
     log.error("starlink token rejected during report; stopping bridge", { error = resp.error })
-    stop()
+    stopping = true
+    cancelActiveTimers()
+    if not finalFlush then
+      error(resp.error)
+    end
     return false, false
   end
   if not resp.ok then
+    observeLinkFailure("report", "HTTP " .. tostring(resp.status))
     log.warn("starlink report non-2xx", { status = resp.status })
     return false, false
   end
 
   if #resp.text == 0 then
+    observeLinkFailure("report", "empty acknowledgement body")
     log.warn("starlink report returned empty acknowledgement body")
     return false, false
   end
   local decOk, confirmed = pcall(json.decode, resp.text)
   if (not decOk) or type(confirmed) ~= "table" then
+    observeLinkFailure("report", "invalid JSON acknowledgement")
     log.warn("starlink report returned invalid JSON acknowledgement")
     return false, false
   end
   local rawConfSeq = finiteNumber(confirmed.sequence)
   if rawConfSeq == nil then
+    observeLinkFailure("report", "acknowledgement missing numeric sequence")
     log.warn("starlink report acknowledgement missing numeric sequence")
     return false, false
   end
@@ -463,6 +618,7 @@ local function flushEventsOnce()
   end
 
   if popped == 0 then
+    observeLinkFailure("report", "acknowledgement did not advance queue")
     log.warn("starlink report acknowledgement did not advance queue", {
       runId = runId,
       confRun = confRun,
@@ -471,11 +627,15 @@ local function flushEventsOnce()
     return false, false
   end
 
+  observeLinkRecovered("report")
   if highestConfirmed > confirmedSeq then
     confirmedSeq = highestConfirmed
-    pcall(kv.set, KV_AFTER_SEQ, tostring(confirmedSeq))
+    if confRun ~= "" then
+      currentRunId = confRun
+    end
+    persistCursor(currentRunId, confirmedSeq)
   end
-  return true, not queueEmpty()
+  return true, not queueEmpty(), true
 end
 
 local function reportLoop()
@@ -534,6 +694,7 @@ local function start(_ctx, config)
 
   stopping = false
   afterCall = 0
+  currentRunId = ""
   confirmedSeq = 0
   fetchedSeq = 0
   eventQueue = {}
@@ -541,29 +702,40 @@ local function start(_ctx, config)
   queueTail = 0
   queueBytes = 0
   activeTimers = {}
+  linkFailed = {}
 
-  local kvOk, saved = pcall(kv.get, KV_AFTER_SEQ)
-  if kvOk and not isNull(saved) then
-    local n = finiteNumber(saved)
-    if n and n > 0 then
-      confirmedSeq = math.floor(n)
-      fetchedSeq = confirmedSeq
+  -- 0.3 I18 parity: bind persisted event cursor strictly to the active run_id so a
+  -- node restart (new run_id, EventBus seq reset to 1) never skips early events.
+  local infoOk, info = pcall(api.call, "node.info", {})
+  if infoOk and type(info) == "table" then
+    currentRunId = nonEmptyString(info.runId) or ""
+  end
+  if currentRunId ~= "" then
+    local savedSeq = loadSavedCursor(currentRunId)
+    if savedSeq > 0 then
+      confirmedSeq = savedSeq
+      fetchedSeq = savedSeq
     end
   end
 
   task.fork(listenLoop)
   task.fork(reportLoop)
-  log.info("starlink bridge started", { serverUrl = baseUrl })
+  log.info("starlink bridge started", { serverUrl = baseUrl, runId = currentRunId })
 end
 
 stop = function()
   stopping = true
-  local pendingTimers = activeTimers
-  activeTimers = {}
-  for timer in pairs(pendingTimers) do
-    pcall(function()
-      timer:cancel()
-    end)
+  cancelActiveTimers()
+  if baseUrl == "" or authToken == "" then
+    return
+  end
+  -- 0.3 SL-H2 parity: perform a bounded best-effort flush on stop so node.stopped
+  -- (published by host right before bridge.stop()) is reported to Starlink before exit.
+  for _ = 1, 4 do
+    local ok, more, sent = flushEventsOnce({ finalFlush = true, timeoutMs = FINAL_FLUSH_TIMEOUT_MS })
+    if (not ok) or ((not more) and (not sent)) then
+      break
+    end
   end
 end
 

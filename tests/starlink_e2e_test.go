@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -34,14 +35,16 @@ type mockStarlinkServer struct {
 	srv   *http.Server
 	url   string
 
-	mu            sync.Mutex
-	nextCall      int64
-	calls         []starlinkCall
-	callNotify    chan struct{}
-	answers       map[int64]map[string]any
-	events        []reportedEvent
-	unauthCount   atomic.Int64
-	announceFails atomic.Int32
+	mu             sync.Mutex
+	nextCall       int64
+	calls          []starlinkCall
+	rawExtraCalls  []map[string]any
+	callNotify     chan struct{}
+	answers        map[int64]map[string]any
+	badAnnounceHit atomic.Int64
+	events         []reportedEvent
+	unauthCount    atomic.Int64
+	announceFails  atomic.Int32
 }
 
 func startMockStarlinkOnAddr(t *testing.T, addr, token string) *mockStarlinkServer {
@@ -144,7 +147,13 @@ func (m *mockStarlinkServer) handle(w http.ResponseWriter, r *http.Request) {
 		deadline := time.Now().Add(500 * time.Millisecond)
 		for {
 			m.mu.Lock()
-			var due []starlinkCall
+			var due []any
+			if len(m.rawExtraCalls) > 0 {
+				for _, raw := range m.rawExtraCalls {
+					due = append(due, raw)
+				}
+				m.rawExtraCalls = nil
+			}
 			for _, c := range m.calls {
 				if c.Number > after {
 					due = append(due, c)
@@ -153,7 +162,7 @@ func (m *mockStarlinkServer) handle(w http.ResponseWriter, r *http.Request) {
 			m.mu.Unlock()
 			if len(due) > 0 || time.Now().After(deadline) {
 				if due == nil {
-					due = []starlinkCall{}
+					due = []any{}
 				}
 				w.Header().Set("Content-Type", "application/json")
 				_ = json.NewEncoder(w).Encode(map[string]any{"calls": due})
@@ -174,7 +183,8 @@ func (m *mockStarlinkServer) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		num, err := strconv.ParseInt(strings.TrimPrefix(p, "announce/"), 10, 64)
-		if err != nil {
+		if err != nil || num <= 0 {
+			m.badAnnounceHit.Add(1)
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
@@ -423,5 +433,145 @@ func TestStarlinkTokenEnvPrecedenceAnd401Stop(t *testing.T) {
 	time.Sleep(1500 * time.Millisecond)
 	if later := srv.unauthCount.Load(); later > afterStop {
 		t.Fatalf("bridge kept retrying after 401 stop (before=%d, after=%d)", afterStop, later)
+	}
+}
+
+func TestStarlinkCursorBoundToRunIdAcrossRestartAndFinalNodeStoppedFlush(t *testing.T) {
+	bcnBin := resolveBCNBin(t)
+	homeDir := setupStarlinkHome(t, bcnBin)
+	const secretToken = "sl-restart-cursor-token-04"
+
+	srv := startMockStarlinkOnAddr(t, "127.0.0.1:0", secretToken)
+	defer srv.Close()
+
+	writeStarlinkConfig(t, homeDir, []bridgeEntry{{
+		ID:               "starlink-restart",
+		Server:           srv.url,
+		Token:            secretToken,
+		ReportIntervalMs: 250,
+	}})
+
+	// Run 1: start node, verify node.started arrives, and trigger graceful shutdown.
+	node1 := startBCNNode(t, bcnBin, homeDir, nil, filepath.Join(t.TempDir(), "node-run1.log"))
+	started1 := srv.waitEventType(t, "node.started", 15*time.Second)
+	if started1.RunID == "" || started1.Sequence <= 0 {
+		_ = node1.Stop()
+		t.Fatalf("unexpected run1 node.started: %+v", started1)
+	}
+
+	// Trigger graceful shutdown via admin IPC (works cleanly on Unix and Windows) so
+	// host publishes node.stopped before bridge.stop() flushes it.
+	if err := node1.adminCall("node.shutdown", map[string]any{}, nil); err != nil {
+		_ = node1.Stop()
+		t.Fatalf("node1 admin node.shutdown: %v", err)
+	}
+	_ = node1.Stop()
+
+	stopped1 := srv.waitEventType(t, "node.stopped", 10*time.Second)
+	if stopped1.RunID != started1.RunID {
+		t.Fatalf("expected node.stopped for run1 %q, got %+v", started1.RunID, stopped1)
+	}
+	if stopped1.Sequence <= started1.Sequence {
+		t.Fatalf("expected run1 node.stopped seq (%d) > node.started seq (%d)", stopped1.Sequence, started1.Sequence)
+	}
+
+	// Run 2: restart node on the SAME homeDir (persisted KV has run1's higher sequence).
+	// Run 2 starts with a new run_id and EventBus seq reset to 1: node.started MUST arrive!
+	node2 := startBCNNode(t, bcnBin, homeDir, nil, filepath.Join(t.TempDir(), "node-run2.log"))
+	defer func() { _ = node2.Stop() }()
+
+	deadline := time.Now().Add(15 * time.Second)
+	var started2 *reportedEvent
+	for time.Now().Before(deadline) {
+		for _, ev := range srv.reportedEvents() {
+			if ev.EventType == "node.started" && ev.RunID != started1.RunID {
+				copyEv := ev
+				started2 = &copyEv
+				break
+			}
+		}
+		if started2 != nil {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if started2 == nil {
+		t.Fatalf("run2 node.started was skipped across restart (stale cursor bug)! events=%+v", srv.reportedEvents())
+	}
+	if started2.Sequence > stopped1.Sequence {
+		t.Fatalf("expected run2 node.started sequence (%d) to reset <= run1 stopped seq (%d)", started2.Sequence, stopped1.Sequence)
+	}
+}
+
+func TestStarlinkErrorClassificationValidationAndLinkTransitions(t *testing.T) {
+	bcnBin := resolveBCNBin(t)
+	homeDir := setupStarlinkHome(t, bcnBin)
+	const secretToken = "sl-parity-token-05"
+
+	srv := startMockStarlinkOnAddr(t, "127.0.0.1:0", secretToken)
+	defer srv.Close()
+
+	writeStarlinkConfig(t, homeDir, []bridgeEntry{{
+		ID:               "starlink-parity",
+		Server:           srv.url,
+		Token:            secretToken,
+		ReportIntervalMs: 250,
+	}})
+
+	node := startBCNNode(t, bcnBin, homeDir, nil, filepath.Join(t.TempDir(), "node-parity.log"))
+	defer func() { _ = node.Stop() }()
+
+	srv.waitEventType(t, "node.started", 15*time.Second)
+
+	// 1. Disallowed/unexposed method returns LookupError (not flattened "Error").
+	c1 := srv.enqueueCall("forbidden.unexposed_method", map[string]any{})
+	ans1 := srv.waitAnswer(t, c1, 15*time.Second)
+	if ans1["ok"] != false {
+		t.Fatalf("expected ok=false for forbidden method, got %+v", ans1)
+	}
+	errObj, _ := ans1["error"].(map[string]any)
+	if errObj == nil || errObj["type"] != "LookupError" {
+		t.Fatalf("expected error.type=LookupError for unexposed method, got %+v", ans1)
+	}
+
+	// 2. Malformed calls (missing number, bad params) are ignored without PUT announce/0.
+	srv.mu.Lock()
+	srv.rawExtraCalls = append(srv.rawExtraCalls,
+		map[string]any{"request": map[string]any{"method": "node.info", "params": map[string]any{}}},
+		map[string]any{"number": 999, "request": map[string]any{"method": "node.info", "params": "not-an-object"}},
+	)
+	srv.mu.Unlock()
+	c2 := srv.enqueueCall("node.info", map[string]any{})
+	ans2 := srv.waitAnswer(t, c2, 15*time.Second)
+	if ans2["ok"] != true {
+		t.Fatalf("expected valid call after malformed entries to succeed, got %+v", ans2)
+	}
+	if hits := srv.badAnnounceHit.Load(); hits != 0 {
+		t.Fatalf("expected 0 invalid announce/0 calls, got %d", hits)
+	}
+
+	// 3. Transient announce 503 outage logs starlink.failed then starlink.recovered on retry success.
+	srv.announceFails.Store(1)
+	c3 := srv.enqueueCall("agents.list", map[string]any{})
+	ans3 := srv.waitAnswer(t, c3, 15*time.Second)
+	if ans3["ok"] != true {
+		t.Fatalf("expected agents.list to recover after 503, got %+v", ans3)
+	}
+	var logBuf strings.Builder
+	logBuf.WriteString(node.LogText())
+	if entries, err := os.ReadDir(filepath.Join(homeDir, "logs")); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			if raw, err := os.ReadFile(filepath.Join(homeDir, "logs", entry.Name())); err == nil {
+				logBuf.WriteByte('\n')
+				logBuf.Write(raw)
+			}
+		}
+	}
+	logText := logBuf.String()
+	if !strings.Contains(logText, "starlink.failed") || !strings.Contains(logText, "starlink.recovered") {
+		t.Fatalf("expected starlink.failed and starlink.recovered log transitions, got:\n%s", logText)
 	}
 }
