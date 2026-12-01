@@ -76,10 +76,12 @@ function Link:failed(request, kind, message)
 	end
 end
 
--- send performs one HTTP request to the server. Returns (body, nil) on 2xx,
--- (nil, "rejected") on 401, (nil, "stopped") while stopping, or (nil, nil)
--- after noting a transport, timeout, or non-2xx HTTP failure.
-function Link:send(request, method, path, limit_ms, query, body)
+-- send performs one HTTP request to the server. When parse is given, it validates
+-- and transforms the 2xx body before resetting backoff or publishing recovery.
+-- Returns (value, nil) on success, (nil, "rejected") on 401, (nil, "stopped")
+-- while stopping, or (nil, nil) after noting a transport, timeout, HTTP, or
+-- decode failure.
+function Link:send(request, method, path, limit_ms, query, body, parse)
 	if self.stopping then
 		return nil, "stopped"
 	end
@@ -110,6 +112,15 @@ function Link:send(request, method, path, limit_ms, query, body)
 		self:failed(request, "http", tostring(status))
 		return nil, nil
 	end
+	local value = res.body
+	if parse ~= nil then
+		local parsed, parse_err = parse(res.body)
+		if parsed == nil then
+			self:failed(request, "decode", tostring(parse_err))
+			return nil, nil
+		end
+		value = parsed
+	end
 	self.backoff_ms = FIRST_BACKOFF_MS
 	self.through = true
 	self:wake_waiters()
@@ -117,7 +128,7 @@ function Link:send(request, method, path, limit_ms, query, body)
 		self.failing[request] = nil
 		bcn.audit.publish("starlink.recovered", CONTEXT, { request = request })
 	end
-	return res.body, nil
+	return value, nil
 end
 
 function Link:back_off()

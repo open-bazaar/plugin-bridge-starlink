@@ -69,9 +69,20 @@ local function answer_call(self, call)
 	end
 end
 
+local function parse_listen(body)
+	local ok, decoded = pcall(bcn.json.decode, body)
+	if not ok then
+		return nil, decoded
+	end
+	if type(decoded) ~= "table" or type(decoded.calls) ~= "table" then
+		return nil, "listen response must be a JSON object with a calls list"
+	end
+	return decoded.calls
+end
+
 function Calls:listen()
 	while not self.link.stopping do
-		local body, err = self.link:send("listen", "GET", "listen", LISTEN_MS, "after=" .. tostring(self.after))
+		local list, err = self.link:send("listen", "GET", "listen", LISTEN_MS, "after=" .. tostring(self.after), nil, parse_listen)
 		if err == "rejected" then
 			self.on_rejected()
 			return
@@ -79,25 +90,16 @@ function Calls:listen()
 		if err == "stopped" then
 			return
 		end
-		if body == nil then
+		if list == nil then
 			self.link:back_off()
 		else
-			local ok, decoded = pcall(bcn.json.decode, body)
-			if not ok or type(decoded) ~= "table" then
-				self.link:failed("listen", "decode", tostring(decoded))
-				self.link:back_off()
-			else
-				local list = decoded.calls
-				if type(list) == "table" then
-					for i = 1, #list do
-						local call = list[i]
-						if type(call) == "table" and type(call.number) == "number" then
-							if call.number > self.after then
-								self.after = call.number
-							end
-							bcn.fork(answer_call, self, call)
-						end
+			for i = 1, #list do
+				local call = list[i]
+				if type(call) == "table" and type(call.number) == "number" then
+					if call.number > self.after then
+						self.after = call.number
 					end
+					bcn.fork(answer_call, self, call)
 				end
 			end
 		end

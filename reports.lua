@@ -85,6 +85,17 @@ function Reports:put(run_id, sequence, json_line)
 	end
 end
 
+local function parse_report(body)
+	local ok, confirmed = pcall(bcn.json.decode, body)
+	if not ok then
+		return nil, confirmed
+	end
+	if type(confirmed) ~= "table" or type(confirmed.run_id) ~= "string" or type(confirmed.sequence) ~= "number" then
+		return nil, "report response must include run_id and sequence"
+	end
+	return confirmed
+end
+
 function Reports:send()
 	local buf = self.batch_buf
 	while not self.link.stopping do
@@ -120,7 +131,7 @@ function Reports:send()
 		for i = 1, count do
 			buf[i] = nil
 		end
-		local answer, err = self.link:send("report", "POST", "report", link.REQUEST_MS, nil, body)
+		local confirmed, err = self.link:send("report", "POST", "report", link.REQUEST_MS, nil, body, parse_report)
 		if err == "rejected" then
 			self.on_rejected()
 			return
@@ -128,38 +139,32 @@ function Reports:send()
 		if err == "stopped" then
 			return
 		end
-		if answer == nil then
+		if confirmed == nil then
 			self.link:back_off()
 		else
-			local ok, confirmed = pcall(bcn.json.decode, answer)
-			if not ok or type(confirmed) ~= "table" or type(confirmed.run_id) ~= "string" or type(confirmed.sequence) ~= "number" then
-				self.link:failed("report", "decode", tostring(confirmed))
+			local popped = 0
+			while self.head <= self.tail
+				and self.q_run[self.head] == confirmed.run_id
+				and self.q_seq[self.head] <= confirmed.sequence do
+				local idx = self.head
+				self.bytes = self.bytes - #self.q_json[idx]
+				self.q_run[idx] = nil
+				self.q_seq[idx] = nil
+				self.q_json[idx] = nil
+				self.head = idx + 1
+				popped = popped + 1
+			end
+			if self.head > self.tail then
+				self.head = 1
+				self.tail = 0
+				self.bytes = 0
+			end
+			if self.dropped > 0 then
+				bcn.log.warning("%d audit events were dropped while the server did not take them", self.dropped)
+				self.dropped = 0
+			end
+			if popped == 0 and self.head <= self.tail and self.q_run[self.head] == confirmed.run_id then
 				self.link:back_off()
-			else
-				local popped = 0
-				while self.head <= self.tail
-					and self.q_run[self.head] == confirmed.run_id
-					and self.q_seq[self.head] <= confirmed.sequence do
-					local idx = self.head
-					self.bytes = self.bytes - #self.q_json[idx]
-					self.q_run[idx] = nil
-					self.q_seq[idx] = nil
-					self.q_json[idx] = nil
-					self.head = idx + 1
-					popped = popped + 1
-				end
-				if self.head > self.tail then
-					self.head = 1
-					self.tail = 0
-					self.bytes = 0
-				end
-				if self.dropped > 0 then
-					bcn.log.warning("%d audit events were dropped while the server did not take them", self.dropped)
-					self.dropped = 0
-				end
-				if popped == 0 and self.head <= self.tail and self.q_run[self.head] == confirmed.run_id then
-					self.link:back_off()
-				end
 			end
 		end
 	end
