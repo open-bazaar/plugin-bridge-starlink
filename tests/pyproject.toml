@@ -1,0 +1,18 @@
+[project]
+name = "plugin-bridge-starlink-e2e"
+version = "0.0.0"
+requires-python = ">=3.15"
+dependencies = [
+    "bazaar-contrib-server-computer~=0.3.0rc1",
+    "bazaar-contrib-sqlite~=0.3.0rc1",
+    "bazaar-contrib-timer~=0.3.0rc26",
+    "httpx>=0.28.0,<1",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["."]
+addopts = "-p no:anyio"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
