@@ -1,0 +1,32 @@
+name = "starlink"
+version = "0.4.0-rc.1"
+kind = "starlink"
+main = "main.lua"
+description = "Connects a Bazaar Compute Node to a Bazaar Compute server."
+
+[permissions]
+network = ["*"]
+private_hosts = ["*"]
+env = ["token"]
+host_api = [
+  "agent-configuration.*",
+  "agent-activity.*",
+  "collaboration.*",
+  "conversation.*",
+  "messages.*",
+  "reminder.*",
+  "node.*",
+  "system-service.*",
+  "plugins.*",
+]
+
+[options.server]
+type = "string"
+description = "Base URL of the Bazaar Compute server."
+required = true
+
+[options.token]
+type = "string"
+description = "Computer authentication token issued by the server."
+required = true
+write_only = true

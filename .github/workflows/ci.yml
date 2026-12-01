@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  checks:
+    name: Checks (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Run Offline Plugin Checks
+        uses: open-bazaar/test-bazaar-plugin/offline@v0
+        with:
+          # The starlink host support is still in the 0.4 stack; move back to 0.4 once it lands.
+          bcn-ref: feat/0.4-task-12-starlink
+
+  e2e:
+    name: E2E (Bazaar Server)
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Checkout bcn
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: yuchanns/bazaar-compute-node
+          ref: feat/0.4-task-12-starlink
+          path: .bcn-src
+          persist-credentials: false
+
+      - name: Build bcn
+        env:
+          GOPRIVATE: github.com/yuchanns/bazaar-compute-node
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          (cd .bcn-src && GOBIN="$RUNNER_TEMP/bin" go install -ldflags "-X main.version=0.4.0-rc.1" ./cmd/bcn)
+          rm -rf .bcn-src
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/bin/bcn" --version
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        with:
+          version: '0.13.0'
+
+      - name: Run Real Bazaar Server E2E
+        run: |
+          cd tests
+          uv sync --prerelease allow
+          uv run --no-sync pytest -vv -s test_starlink_e2e.py
